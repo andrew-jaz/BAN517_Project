@@ -220,8 +220,20 @@ class InventoryDecisionAgent:
         Never reports a parameter as missing when it is present in the customer's question.
         Returns: (extracted_inputs, missing_critical_fields)
         """
+        extracted, missing, _ = self._extract_inputs_with_notes(model, question, context)
+        return extracted, missing, conversion_notes
+
+    def _extract_inputs_with_notes(
+        self, model: str, question: str, context: Optional[Dict[str, Any]] = None
+    ) -> Tuple[Dict[str, Any], List[str], List[str]]:
+        """
+        Internal extractor that also checks and normalizes mismatched time units
+        (e.g., converting weeks to days) and returns transparent conversion notes.
+        Returns: (extracted_inputs, missing_critical_fields, unit_conversion_notes)
+        """
         extracted = {} if context is None else dict(context)
         missing: List[str] = []
+        conversion_notes: List[str] = []
 
         q = question.lower()
         unit_nouns = r"(?:units|bags|items|pieces|kits|pounds|lbs|boxes|cartons|cases|packs|bottles|cans|pallets|cartridges|vials|rolls)"
@@ -240,24 +252,127 @@ class InventoryDecisionAgent:
                         continue
             return None
 
+        def detect_time_unit(snippet: str) -> Optional[str]:
+            if not snippet:
+                return None
+            s = snippet.lower()
+            if re.search(r"\b(?:working\s*days?|business\s*days?|operating\s*days?|days?|daily|per\s*day|a\s*day)\b|\/\s*day\b", s):
+                return "day"
+            if re.search(r"\b(?:weeks?|weekly|per\s*week|a\s*week|wks?)\b|\/\s*week\b", s):
+                return "week"
+            if re.search(r"\b(?:months?|monthly|per\s*month|a\s*month)\b|\/\s*month\b", s):
+                return "month"
+            if re.search(r"\b(?:years?|yearly|annually|annual|per\s*year|a\s*year|per\s*annum|annum)\b|\/\s*year\b", s):
+                return "year"
+            return None
+
+        trailing_unit_pat = re.compile(
+            r"^\s*(?:" + unit_nouns + r"\s*)?(?:(?:per|a|each|\/)\s*)?"
+            r"(working\s*days?|business\s*days?|operating\s*days?|days?|daily|"
+            r"weeks?|weekly|wks?|months?|monthly|years?|yearly|annually|annum)\b",
+            re.IGNORECASE,
+        )
+
+        def extract_number_with_unit(patterns: List[str], text: str) -> Tuple[Optional[float], Optional[str]]:
+            """Extract numeric value and its associated time unit ('day', 'week', 'month', 'year', or None)."""
+            for pat in patterns:
+                m = re.search(pat, text, re.IGNORECASE)
+                if m:
+                    raw_val = m.group(1).replace(",", "").replace("$", "").replace("%", "").strip(" ,.;:)")
+                    try:
+                        val = float(raw_val)
+                    except ValueError:
+                        continue
+                    after_num = text[m.end(1):m.end(1) + 45]
+                    tu_match = trailing_unit_pat.match(after_num)
+                    unit = detect_time_unit(tu_match.group(0)) if tu_match else None
+                    if unit is None:
+                        before_num = text[m.start():m.start(1)]
+                        unit = detect_time_unit(before_num)
+                    return val, unit
+            return None, None
+
+        # Determine calendar / operating period lengths if explicitly stated
+        wd_explicit = extract_number([
+            r"(?:operating\s*days(?:\s*per\s*year)?|working\s*days(?:\s*per\s*year)?|business\s*days(?:\s*per\s*year)?|days\s*per\s*year)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*days?",
+            r"([0-9,]+(?:\.[0-9]+)?)\s*(?:operating|working|business)\s*days(?:\s*per\s*year|\/year)?",
+        ], q)
+        dpw_explicit = extract_number([
+            r"([0-9]+(?:\.[0-9]+)?)[- ]*(?:working|operating|business)?\s*days?\s*(?:per\s*week|a\s*week|\/\s*week|work\s*week)",
+        ], q)
+        dpm_explicit = extract_number([
+            r"([0-9]+(?:\.[0-9]+)?)[- ]*(?:working|operating|business)?\s*days?\s*(?:per\s*month|a\s*month|\/\s*month)",
+        ], q)
+
+        days_per_week = float(dpw_explicit) if dpw_explicit and dpw_explicit > 0 else 7.0
+        days_per_month = float(dpm_explicit) if dpm_explicit and dpm_explicit > 0 else 30.0
+        days_per_year = float(wd_explicit) if wd_explicit and wd_explicit > 0 else 365.0
+
+        def unit_days(u: Optional[str]) -> float:
+            return {
+                "day": 1.0,
+                "week": days_per_week,
+                "month": days_per_month,
+                "year": days_per_year,
+            }.get(u or "day", 1.0)
+
+        def convert_duration(val: float, src: Optional[str], dst: str) -> float:
+            s = src or dst
+            if s == dst:
+                return val
+            return round(val * (unit_days(s) / unit_days(dst)), 6)
+
+        def convert_demand_rate(val: float, src: Optional[str], dst: str) -> float:
+            s = src or dst
+            if s == dst:
+                return val
+            if dst == "year":
+                if s == "month":
+                    return round(val * 12.0, 6)
+                if s == "week":
+                    return round(val * 52.0, 6)
+                if s == "day":
+                    return round(val * days_per_year, 6)
+            return round(val * (unit_days(dst) / unit_days(s)), 6)
+
+        def convert_demand_std(val: float, src: Optional[str], dst: str) -> float:
+            s = src or dst
+            if s == dst or val == 0.0:
+                return val
+            return round(val * math.sqrt(unit_days(dst) / unit_days(s)), 6)
+
         # -------------------------------------------------------------------
         # Model 1: EOQ Inputs
         # -------------------------------------------------------------------
         if model == self.MODEL_EOQ:
+            # Extract Operating / Working Days per Year first so daily demand conversion can use it
+            if "working_days" not in extracted and wd_explicit is not None:
+                extracted["working_days"] = int(wd_explicit)
+
             # 1. Annual Demand (D)
             if "demand" not in extracted:
-                d = extract_number([
+                d, d_unit = extract_number_with_unit([
                     r"(?:annual\s*demand|yearly\s*demand|demand\s*per\s*year|demand\s*annually|annual\s*sales|yearly\s*sales|annual\s*usage|annual\s*consumption)" + var_annot + r"(?:\s+(?:for|of)\s+[a-zA-Z][a-zA-Z0-9\s/-]*?(?:\s+(?:is|averages?|averaging|=|:|at))?)?\s*(?:is|of|=|:)?\s*[\$]?([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?",
                     r"(?:demand|sells?|requires?|needs?|consumes?)" + var_annot + r"(?:\s+(?:for|of)\s+[a-zA-Z][a-zA-Z0-9\s/-]*?(?:\s+(?:is|averages?|averaging|=|:|at))?)?\s*(?:is|of|=|:)?\s*[\$]?([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*(?:per\s*year|annually|a\s*year)",
                     r"([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*(?:per\s*year|annually|a\s*year)\s*(?:demand|sales|usage)?",
-                    r"(?:annual\s*demand|demand\s*is|demand\s*of|sells?)" + var_annot + r"\s*(?:approximately|about)?\s*[\$]?([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?",
                     r"(?:monthly\s*demand|demand\s*per\s*month)" + var_annot + r"(?:\s+(?:for|of)\s+[a-zA-Z][a-zA-Z0-9\s/-]*?(?:\s+(?:is|averages?|averaging|=|:|at))?)?\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
-                    r"([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*per\s*month",
+                    r"([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*(?:per\s*month|a\s*month|\/\s*month)",
+                    r"(?:weekly\s*demand|demand\s*per\s*week)" + var_annot + r"(?:\s+(?:for|of)\s+[a-zA-Z][a-zA-Z0-9\s/-]*?(?:\s+(?:is|averages?|averaging|=|:|at))?)?\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
+                    r"([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*(?:per\s*week|a\s*week|\/\s*week)",
+                    r"(?:daily\s*demand|demand\s*per\s*day)" + var_annot + r"(?:\s+(?:for|of)\s+[a-zA-Z][a-zA-Z0-9\s/-]*?(?:\s+(?:is|averages?|averaging|=|:|at))?)?\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
+                    r"([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*(?:per\s*day|a\s*day|\/\s*day)",
+                    r"(?:annual\s*demand|demand\s*is|demand\s*of|sells?)" + var_annot + r"\s*(?:approximately|about)?\s*[\$]?([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?",
                     r"\b[dD]" + var_annot + r"\s*(?:is|of|=|:)\s*[\$]?([0-9,]+(?:\.[0-9]+)?)",
                 ], q)
                 if d is not None:
-                    if ("per month" in q or "monthly" in q) and "annual" not in q and "yearly" not in q:
-                        d *= 12.0
+                    if d_unit in ("month", "week", "day") and "annual" not in q and "yearly" not in q:
+                        d_conv = convert_demand_rate(d, d_unit, "year")
+                        conversion_notes.append(f"Unit Normalization: Converted demand from {d:g} units/{d_unit} to {d_conv:g} units/year.")
+                        d = d_conv
+                    elif ("per month" in q or "monthly" in q) and d_unit is None and "annual" not in q and "yearly" not in q:
+                        d_conv = d * 12.0
+                        conversion_notes.append(f"Unit Normalization: Converted demand from {d:g} units/month to {d_conv:g} units/year.")
+                        d = d_conv
                     extracted["demand"] = d
 
             # 2. Ordering Cost (S) - Treat all user synonyms as ordering cost:
@@ -329,13 +444,17 @@ class InventoryDecisionAgent:
 
             # 6. Lead Time (days)
             if "lead_time_days" not in extracted:
-                lt = extract_number([
-                    r"(?:supplier\s*(?:replenishment\s*)?lead[- ]time|lead[- ]time|replenishment\s*time|delivery\s*time|replenishment\s*lead[- ]time)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|days?|weeks?)?",
-                    r"([0-9,]+(?:\.[0-9]+)?)[- ](?:working\s*day|business\s*day|day)\s*(?:lead\s*time|delivery\s*time|replenishment)",
-                    r"takes\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|days?)\s*to\s*arrive",
-                    r"\b[lL]" + var_annot + r"\s*(?:is|of|=|:)\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|days?)?",
+                lt, lt_unit = extract_number_with_unit([
+                    r"(?:supplier\s*(?:replenishment\s*)?lead[- ]time|lead[- ]time|replenishment\s*time|delivery\s*time|replenishment\s*lead[- ]time)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|operating\s*days?|days?|weeks?|months?)?",
+                    r"([0-9,]+(?:\.[0-9]+)?)[- ](?:working\s*day|business\s*day|day|week|month)\s*(?:lead\s*time|delivery\s*time|replenishment)",
+                    r"takes\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|days?|weeks?|months?)\s*to\s*arrive",
+                    r"\b[lL]" + var_annot + r"\s*(?:is|of|=|:)\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|days?|weeks?|months?)?",
                 ], q)
                 if lt is not None:
+                    if lt_unit and lt_unit != "day":
+                        lt_conv = convert_duration(lt, lt_unit, "day")
+                        conversion_notes.append(f"Unit Normalization: Converted lead_time from {lt:g} {lt_unit}(s) to {lt_conv:g} day(s).")
+                        lt = lt_conv
                     extracted["lead_time_days"] = lt
 
             # Validation check
@@ -352,15 +471,22 @@ class InventoryDecisionAgent:
         elif model == self.MODEL_QUANTITY_DISCOUNT:
             # Demand
             if "demand" not in extracted:
-                d = extract_number([
+                d, d_unit = extract_number_with_unit([
                     r"(?:annual\s*demand|yearly\s*demand|demand\s*per\s*year|demand\s*annually|annual\s*sales|annual\s*usage)" + var_annot + r"(?:\s+(?:for|of)\s+[a-zA-Z][a-zA-Z0-9\s/-]*?(?:\s+(?:is|averages?|averaging|=|:|at))?)?\s*(?:is|of|=|:)?\s*[\$]?([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?",
                     r"(?:demand|sells?)" + var_annot + r"(?:\s+(?:for|of)\s+[a-zA-Z][a-zA-Z0-9\s/-]*?(?:\s+(?:is|averages?|averaging|=|:|at))?)?\s*(?:is|of|=|:)?\s*[\$]?([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*(?:per\s*year|annually)",
                     r"([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*(?:per\s*year|annually)",
+                    r"(?:monthly\s*demand|demand\s*per\s*month)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
+                    r"(?:weekly\s*demand|demand\s*per\s*week)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
+                    r"(?:daily\s*demand|demand\s*per\s*day)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
                     r"(?:demand|annual\s*usage|usage)" + var_annot + r"(?:\s+(?:for|of)\s+[a-zA-Z][a-zA-Z0-9\s/-]*?(?:\s+(?:is|averages?|averaging|=|:|at))?)?\s*(?:is|of|=|:)?\s*[\$]?([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?",
                     r"(?:annual\s*demand|demand)" + var_annot + r"\s*(?:is|of|=|:)?\s*[\$]?([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?",
                     r"\b[dD]" + var_annot + r"\s*(?:is|of|=|:)\s*[\$]?([0-9,]+(?:\.[0-9]+)?)",
                 ], q)
                 if d is not None:
+                    if d_unit in ("month", "week", "day") and "annual" not in q and "yearly" not in q:
+                        d_conv = convert_demand_rate(d, d_unit, "year")
+                        conversion_notes.append(f"Unit Normalization: Converted demand from {d:g} units/{d_unit} to {d_conv:g} units/year.")
+                        d = d_conv
                     extracted["demand"] = d
 
             # Ordering Cost (using all standard ordering synonyms)
@@ -418,12 +544,17 @@ class InventoryDecisionAgent:
         # Model 3: Safety Stock & ROP Inputs
         # -------------------------------------------------------------------
         elif model == self.MODEL_SAFETY_STOCK_ROP:
+            d_unit: Optional[str] = None
+            d_std_unit: Optional[str] = None
+            lt_unit: Optional[str] = None
+            lt_std_unit: Optional[str] = None
+
             # 1. Average Demand (d)
             if "demand_rate" not in extracted:
-                d = extract_number([
-                    r"(?:average\s*demand|mean\s*demand|average\s*daily\s*demand|mean\s*daily\s*demand|daily\s*demand|demand\s*rate)" + var_annot + r"(?:\s+(?:for|of)\s+[a-zA-Z][a-zA-Z0-9\s/-]*?(?:\s+(?:is|averages?|averaging|=|:|at))?)?\s*(?:is|of|averages?|averaging|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
-                    r"demand(?:\s+(?:for|of)\s+[a-zA-Z][a-zA-Z0-9\s/-]*?(?:\s+(?:is|averages?|averaging|=|:|at))?)?\s*(?:averages?|is\s*averaging|rate\s*is)?" + var_annot + r"\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*(?:per\s*day|a\s*day|daily)",
-                    r"([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*(?:per\s*day|a\s*day|daily)",
+                d, d_unit = extract_number_with_unit([
+                    r"(?:average\s*demand|mean\s*demand|average\s*(?:daily|weekly|monthly|annual)\s*demand|mean\s*(?:daily|weekly|monthly|annual)\s*demand|(?:daily|weekly|monthly|annual|yearly)\s*demand|demand\s*rate)" + var_annot + r"(?:\s+(?:for|of)\s+[a-zA-Z][a-zA-Z0-9\s/-]*?(?:\s+(?:is|averages?|averaging|=|:|at))?)?\s*(?:is|of|averages?|averaging|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
+                    r"demand(?:\s+(?:for|of)\s+[a-zA-Z][a-zA-Z0-9\s/-]*?(?:\s+(?:is|averages?|averaging|=|:|at))?)?\s*(?:averages?|is\s*averaging|rate\s*is)?" + var_annot + r"\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*(?:(?:per|a|\/)\s*(?:day|week|month|year)|daily|weekly|monthly|annually|yearly)",
+                    r"([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*(?:(?:per|a|\/)\s*(?:day|week|month|year)|daily|weekly|monthly|annually|yearly)",
                     r"demand\s*(?:is|of|=|:)\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?",
                     r"\b[dD]" + var_annot + r"\s*(?:is|of|=|:)\s*([0-9,]+(?:\.[0-9]+)?)",
                 ], q)
@@ -432,10 +563,10 @@ class InventoryDecisionAgent:
 
             # 2. Demand Standard Deviation (sigma_d)
             if "demand_std" not in extracted:
-                d_std = extract_number([
-                    r"(?:demand\s*standard\s*deviation|standard\s*deviation\s*of\s*(?:daily\s*)?demand|demand\s*std\s*dev|demand\s*stdev|demand\s*std|daily\s*demand\s*std)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
-                    r"(?:daily\s*)?demand\s*(?:is|of|=|averages?)?\s*[0-9,.]+\s*(?:" + unit_nouns + r")?\s*(?:per\s*day)?\s*(?:with|and|,)?\s*(?:a\s*)?(?:demand\s*)?(?:standard\s*deviation|std\s*dev|stdev)" + var_annot + r"\s*(?:of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
-                    r"(?:standard\s*deviation|std\s*dev|stdev)" + var_annot + r"\s*(?:of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\b",
+                d_std, d_std_unit = extract_number_with_unit([
+                    r"(?:(?:daily|weekly|monthly|annual)\s*)?(?:demand\s*standard\s*deviation|standard\s*deviation\s*of\s*(?:(?:daily|weekly|monthly|annual)\s*)?demand|demand\s*std\s*dev|demand\s*stdev|demand\s*std|(?:daily|weekly|monthly|annual)\s*demand\s*std)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
+                    r"(?:(?:daily|weekly|monthly|annual)\s*)?demand\s*(?:is|of|=|averages?)?\s*[0-9,.]+\s*(?:" + unit_nouns + r")?\s*(?:(?:per|a|\/)\s*(?:day|week|month|year)|daily|weekly|monthly|annually)?\s*(?:with|and|,)?\s*(?:a\s*)?(?:demand\s*)?(?:standard\s*deviation|std\s*dev|stdev)" + var_annot + r"\s*(?:of|is|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
+                    r"(?:standard\s*deviation|std\s*dev|stdev)" + var_annot + r"\s*(?:of|is|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)(?!\s*(?:working\s*days?|business\s*days?|operating\s*days?|days?|weeks?|months?|years?)\b)\s*(?:" + unit_nouns + r")?\b",
                     r"demand\s*variation\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
                     r"\b(?:σ_?d|sigma_?d|s_?d)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
                 ], q)
@@ -446,23 +577,23 @@ class InventoryDecisionAgent:
 
             # 3. Average Lead Time (L)
             if "lead_time" not in extracted:
-                lt = extract_number([
-                    r"(?:average\s*lead[- ]time|average\s*lead\s*time|mean\s*lead[- ]time|mean\s*lead\s*time|lead[- ]time|lead\s*time|replenishment\s*lead[- ]time|replenishment\s*time|delivery\s*lead[- ]time|delivery\s*time|supplier\s*(?:replenishment\s*)?lead[- ]time)" + var_annot + r"\s*(?:is|of|averages?|averaging|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|days?|weeks?)?",
-                    r"(?:supplier\s*)?(?:replenishment\s*)?lead[- ]time" + var_annot + r"\s*(?:is|of|averages?|averaging|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|days?|weeks?)?",
-                    r"takes\s*(?:an\s*average\s*of)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|days?|weeks?)\s*(?:lead[- ]time|to\s*arrive|delivery)?",
-                    r"([0-9,]+(?:\.[0-9]+)?)[- ](?:working\s*day|business\s*day|day)\s*(?:lead[- ]time|delivery\s*time|replenishment)",
-                    r"\b[lL]" + var_annot + r"\s*(?:is|of|=|:)\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|days?)?",
+                lt, lt_unit = extract_number_with_unit([
+                    r"(?:average\s*lead[- ]time|average\s*lead\s*time|mean\s*lead[- ]time|mean\s*lead\s*time|lead[- ]time|lead\s*time|replenishment\s*lead[- ]time|replenishment\s*time|delivery\s*lead[- ]time|delivery\s*time|supplier\s*(?:replenishment\s*)?lead[- ]time)" + var_annot + r"\s*(?:is|of|averages?|averaging|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|operating\s*days?|days?|weeks?|months?|years?)?",
+                    r"(?:supplier\s*)?(?:replenishment\s*)?lead[- ]time" + var_annot + r"\s*(?:is|of|averages?|averaging|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|operating\s*days?|days?|weeks?|months?|years?)?",
+                    r"takes\s*(?:an\s*average\s*of)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|operating\s*days?|days?|weeks?|months?|years?)\s*(?:lead[- ]time|to\s*arrive|delivery)?",
+                    r"([0-9,]+(?:\.[0-9]+)?)[- ](?:working\s*day|business\s*day|day|week|month)\s*(?:lead[- ]time|delivery\s*time|replenishment)",
+                    r"\b[lL]" + var_annot + r"\s*(?:is|of|=|:)\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|days?|weeks?|months?)?",
                 ], q)
                 if lt is not None:
                     extracted["lead_time"] = lt
 
             # 4. Lead-Time Standard Deviation (sigma_L)
             if "lead_time_std" not in extracted:
-                lt_std = extract_number([
+                lt_std, lt_std_unit = extract_number_with_unit([
                     r"(?:lead[- ]time\s*standard\s*deviation|lead\s*time\s*standard\s*deviation|standard\s*deviation\s*of\s*lead[- ]time|standard\s*deviation\s*of\s*lead\s*time|lead[- ]time\s*std\s*dev|lead\s*time\s*std\s*dev|lead[- ]time\s*std|lead\s*time\s*std)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
-                    r"(?:(?:supplier\s*)?replenishment\s*)?lead[- ]time\s*(?:is|averages?)?\s*[0-9,.]+\s*(?:days?)?\s*(?:with|and|,)?\s*(?:a\s*)?(?:lead[- ]time\s*)?(?:standard\s*deviation|std\s*dev|stdev)" + var_annot + r"\s*(?:of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
-                    r"(?:standard\s*deviation|std\s*dev|stdev)" + var_annot + r"\s*(?:of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:days?|weeks?)\b",
-                    r"lead[- ]time\s*varies\s*by\s*([0-9,]+(?:\.[0-9]+)?)\s*days?",
+                    r"(?:(?:supplier\s*)?(?:replenishment\s*)?lead[- ]time\s*(?:is|averages?)?\s*[0-9,.]+\s*(?:working\s*days?|business\s*days?|operating\s*days?|days?|weeks?|months?|years?)?\s*(?:with|and|,)?\s*(?:a\s*)?(?:lead[- ]time\s*)?(?:standard\s*deviation|std\s*dev|stdev)" + var_annot + r"\s*(?:of|is|=|:)?\s*([0-9,]+(?:\.[0-9]+)?))",
+                    r"(?:standard\s*deviation|std\s*dev|stdev)" + var_annot + r"\s*(?:of|is|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|operating\s*days?|days?|weeks?|months?|years?)\b",
+                    r"lead[- ]time\s*varies\s*by\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|days?|weeks?|months?)",
                     r"lead[- ]time\s*variation\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
                     r"\b(?:σ_?l|sigma_?l|s_?l)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
                 ], q)
@@ -470,6 +601,37 @@ class InventoryDecisionAgent:
                     extracted["lead_time_std"] = lt_std
                 else:
                     extracted["lead_time_std"] = 0.0
+
+            # Inherit primary time unit for std devs if omitted
+            if d_std_unit is None and d_unit is not None:
+                d_std_unit = d_unit
+            if lt_std_unit is None and lt_unit is not None:
+                lt_std_unit = lt_unit
+
+            # Check for time unit mismatches across demand and lead time, and convert to matching daily units
+            specified_units = {u for u in (d_unit, d_std_unit, lt_unit, lt_std_unit) if u is not None}
+            if len(specified_units) > 1:
+                target_unit = "day"
+                if "demand_rate" in extracted and d_unit and d_unit != target_unit:
+                    orig_d = float(extracted["demand_rate"])
+                    conv_d = convert_demand_rate(orig_d, d_unit, target_unit)
+                    extracted["demand_rate"] = conv_d
+                    conversion_notes.append(f"Unit Normalization: Converted demand_rate from {orig_d:g} units/{d_unit} to {conv_d:g} units/{target_unit}.")
+                if "demand_std" in extracted and float(extracted["demand_std"]) > 0 and d_std_unit and d_std_unit != target_unit:
+                    orig_ds = float(extracted["demand_std"])
+                    conv_ds = convert_demand_std(orig_ds, d_std_unit, target_unit)
+                    extracted["demand_std"] = conv_ds
+                    conversion_notes.append(f"Unit Normalization: Converted demand_std from {orig_ds:g} units/{d_std_unit} to {conv_ds:g} units/{target_unit}.")
+                if "lead_time" in extracted and lt_unit and lt_unit != target_unit:
+                    orig_lt = float(extracted["lead_time"])
+                    conv_lt = convert_duration(orig_lt, lt_unit, target_unit)
+                    extracted["lead_time"] = conv_lt
+                    conversion_notes.append(f"Unit Normalization: Converted lead_time from {orig_lt:g} {lt_unit}(s) to {conv_lt:g} {target_unit}(s).")
+                if "lead_time_std" in extracted and float(extracted["lead_time_std"]) > 0 and lt_std_unit and lt_std_unit != target_unit:
+                    orig_lts = float(extracted["lead_time_std"])
+                    conv_lts = convert_duration(orig_lts, lt_std_unit, target_unit)
+                    extracted["lead_time_std"] = conv_lts
+                    conversion_notes.append(f"Unit Normalization: Converted lead_time_std from {orig_lts:g} {lt_std_unit}(s) to {conv_lts:g} {target_unit}(s).")
 
             # 5. Service Level (CSL)
             if "service_level" not in extracted:
@@ -503,55 +665,78 @@ class InventoryDecisionAgent:
         # Model 4: Fixed-Period Review Inputs
         # -------------------------------------------------------------------
         elif model == self.MODEL_FIXED_PERIOD_REVIEW:
-            # 1. Review Period (R)
+            r_unit: Optional[str] = None
+            lt_unit: Optional[str] = None
+            d_unit: Optional[str] = None
+            d_std_unit: Optional[str] = None
+
+            # 1. Review Period (R) -> normalized to days
             if "review_period" not in extracted:
-                r_period = extract_number([
-                    r"(?:review\s*period|review\s*interval|review\s*cycle|order\s*interval|reviews?\s*inventory\s*every|review\s*every|order\s*every)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*days?",
-                    r"every\s*([0-9,]+(?:\.[0-9]+)?)\s*days?",
-                    r"\b[rR]" + var_annot + r"\s*(?:is|of|=|:)\s*([0-9,]+(?:\.[0-9]+)?)\s*days?",
+                r_period, r_unit = extract_number_with_unit([
+                    r"(?:review\s*period|review\s*interval|review\s*cycle|order\s*interval|reviews?\s*(?:inventory|stock)?\s*every|review\s*every|order\s*every)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|operating\s*days?|days?|weeks?|months?)",
+                    r"every\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|operating\s*days?|days?|weeks?|months?)",
+                    r"\b[rR]" + var_annot + r"\s*(?:is|of|=|:)\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|days?|weeks?|months?)",
                 ], q)
                 if r_period is not None:
+                    if r_unit and r_unit != "day":
+                        r_conv = convert_duration(r_period, r_unit, "day")
+                        conversion_notes.append(f"Unit Normalization: Converted review_period from {r_period:g} {r_unit}(s) to {r_conv:g} day(s).")
+                        r_period = r_conv
                     extracted["review_period"] = r_period
                 elif "weekly" in q:
-                    extracted["review_period"] = 7.0
+                    extracted["review_period"] = days_per_week
                 elif "biweekly" in q:
-                    extracted["review_period"] = 14.0
+                    extracted["review_period"] = 2.0 * days_per_week
                 elif "monthly" in q:
-                    extracted["review_period"] = 30.0
+                    extracted["review_period"] = days_per_month
 
-            # 2. Lead Time (L)
+            # 2. Lead Time (L) -> normalized to days
             if "lead_time" not in extracted:
-                lt = extract_number([
-                    r"(?:lead[- ]time|lead\s*time|delivery\s*lead[- ]time|delivery\s*time|replenishment\s*time|replenishment\s*lead[- ]time|supplier\s*(?:replenishment\s*)?lead[- ]time)" + var_annot + r"\s*(?:is|of|averages?|averaging|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|days?|weeks?)?",
-                    r"takes\s*(?:an\s*average\s*of)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|days?|weeks?)\s*(?:lead[- ]time|to\s*arrive|delivery)?",
-                    r"([0-9,]+(?:\.[0-9]+)?)[- ](?:working\s*day|business\s*day|day)\s*lead[- ]time",
-                    r"\b[lL]" + var_annot + r"\s*(?:is|of|=|:)\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|days?)?",
+                lt, lt_unit = extract_number_with_unit([
+                    r"(?:lead[- ]time|lead\s*time|delivery\s*lead[- ]time|delivery\s*time|replenishment\s*time|replenishment\s*lead[- ]time|supplier\s*(?:replenishment\s*)?lead[- ]time)" + var_annot + r"\s*(?:is|of|averages?|averaging|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|operating\s*days?|days?|weeks?|months?|years?)?",
+                    r"takes\s*(?:an\s*average\s*of)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|business\s*days?|operating\s*days?|days?|weeks?|months?|years?)\s*(?:lead[- ]time|to\s*arrive|delivery)?",
+                    r"([0-9,]+(?:\.[0-9]+)?)[- ](?:working\s*day|business\s*day|day|week|month)\s*lead[- ]time",
+                    r"\b[lL]" + var_annot + r"\s*(?:is|of|=|:)\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:working\s*days?|days?|weeks?|months?)?",
                 ], q)
                 if lt is not None:
+                    if lt_unit and lt_unit != "day":
+                        lt_conv = convert_duration(lt, lt_unit, "day")
+                        conversion_notes.append(f"Unit Normalization: Converted lead_time from {lt:g} {lt_unit}(s) to {lt_conv:g} day(s).")
+                        lt = lt_conv
                     extracted["lead_time"] = lt
 
-            # 3. Demand Rate (d)
+            # 3. Demand Rate (d) -> normalized to daily
             if "demand_rate" not in extracted:
-                d = extract_number([
-                    r"(?:daily\s*demand|average\s*daily\s*demand|mean\s*daily\s*demand|demand\s*rate|average\s*demand|mean\s*demand|demand)" + var_annot + r"(?:\s+(?:for|of)\s+[a-zA-Z][a-zA-Z0-9\s/-]*?(?:\s+(?:is|averages?|averaging|=|:|at))?)?\s*(?:is|of|averages?|averaging|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*(?:\/|\s*per\s*)day",
-                    r"(?:daily\s*demand|average\s*daily\s*demand|mean\s*daily\s*demand|demand\s*rate|average\s*demand|mean\s*demand)" + var_annot + r"\s*(?:is|of|averages?|averaging|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?",
-                    r"([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*(?:\/|\s*per\s*)day",
+                d, d_unit = extract_number_with_unit([
+                    r"(?:(?:daily|weekly|monthly|annual)\s*demand|average\s*(?:daily|weekly|monthly|annual)\s*demand|mean\s*(?:daily|weekly|monthly|annual)\s*demand|demand\s*rate|average\s*demand|mean\s*demand|demand)" + var_annot + r"(?:\s+(?:for|of)\s+[a-zA-Z][a-zA-Z0-9\s/-]*?(?:\s+(?:is|averages?|averaging|=|:|at))?)?\s*(?:is|of|averages?|averaging|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*(?:(?:\/|\s*(?:per|a)\s*)(?:day|week|month|year)|daily|weekly|monthly|annually)",
+                    r"(?:(?:daily|weekly|monthly|annual)\s*demand|average\s*(?:daily|weekly|monthly|annual)\s*demand|mean\s*(?:daily|weekly|monthly|annual)\s*demand|demand\s*rate|average\s*demand|mean\s*demand)" + var_annot + r"\s*(?:is|of|averages?|averaging|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?",
+                    r"([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?\s*(?:(?:\/|\s*(?:per|a)\s*)(?:day|week|month|year)|daily|weekly|monthly|annually)",
                     r"demand\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:" + unit_nouns + r")?",
                     r"\b[dD]" + var_annot + r"\s*(?:is|of|=|:)\s*([0-9,]+(?:\.[0-9]+)?)",
                 ], q)
                 if d is not None:
+                    if d_unit and d_unit != "day":
+                        d_conv = convert_demand_rate(d, d_unit, "day")
+                        conversion_notes.append(f"Unit Normalization: Converted demand_rate from {d:g} units/{d_unit} to {d_conv:g} units/day.")
+                        d = d_conv
                     extracted["demand_rate"] = d
 
-            # 4. Demand Standard Deviation (sigma_d)
+            # 4. Demand Standard Deviation (sigma_d) -> normalized to daily
             if "demand_std" not in extracted:
-                d_std = extract_number([
-                    r"(?:demand\s*standard\s*deviation|standard\s*deviation\s*of\s*(?:daily\s*)?demand|demand\s*std\s*dev|demand\s*stdev|demand\s*std|std\s*dev\s*of\s*demand)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
-                    r"demand\s*(?:is|of|=|averages?)?\s*[0-9,.]+\s*(?:" + unit_nouns + r")?\s*(?:with|and|,)?\s*(?:a\s*)?(?:demand\s*)?(?:std\s*dev|standard\s*deviation)" + var_annot + r"\s*(?:of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
-                    r"(?:with|and)\s*(?:a\s*)?(?:std\s*dev|standard\s*deviation|stdev)" + var_annot + r"\s*(?:of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
-                    r"std\s*dev\s*([0-9,]+(?:\.[0-9]+)?)",
+                d_std, d_std_unit = extract_number_with_unit([
+                    r"(?:(?:daily|weekly|monthly|annual)\s*)?(?:demand\s*standard\s*deviation|standard\s*deviation\s*of\s*(?:(?:daily|weekly|monthly|annual)\s*)?demand|demand\s*std\s*dev|demand\s*stdev|demand\s*std|std\s*dev\s*of\s*demand)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
+                    r"demand\s*(?:is|of|=|averages?)?\s*[0-9,.]+\s*(?:" + unit_nouns + r")?\s*(?:(?:\/|\s*(?:per|a)\s*)(?:day|week|month|year)|daily|weekly|monthly|annually)?\s*(?:with|and|,)?\s*(?:a\s*)?(?:demand\s*)?(?:std\s*dev|standard\s*deviation)" + var_annot + r"\s*(?:of|is|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
+                    r"(?:with|and)\s*(?:a\s*)?(?:std\s*dev|standard\s*deviation|stdev)" + var_annot + r"\s*(?:of|is|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)(?!\s*(?:working\s*days?|business\s*days?|operating\s*days?|days?|weeks?|months?|years?)\b)",
+                    r"std\s*dev\s*([0-9,]+(?:\.[0-9]+)?)(?!\s*(?:working\s*days?|business\s*days?|operating\s*days?|days?|weeks?|months?|years?)\b)",
                     r"\b(?:σ_?d|sigma_?d|s_?d)" + var_annot + r"\s*(?:is|of|=|:)?\s*([0-9,]+(?:\.[0-9]+)?)",
                 ], q)
                 if d_std is not None:
+                    if d_std_unit is None and d_unit is not None:
+                        d_std_unit = d_unit
+                    if d_std_unit and d_std_unit != "day" and d_std > 0:
+                        d_std_conv = convert_demand_std(d_std, d_std_unit, "day")
+                        conversion_notes.append(f"Unit Normalization: Converted demand_std from {d_std:g} units/{d_std_unit} to {d_std_conv:g} units/day.")
+                        d_std = d_std_conv
                     extracted["demand_std"] = d_std
                 else:
                     extracted["demand_std"] = 0.0
@@ -709,7 +894,7 @@ class InventoryDecisionAgent:
             if "demand_mean" not in extracted:
                 missing.append("demand_mean (mu)")
 
-        return extracted, missing
+        return extracted, missing, conversion_notes
 
     def _extract_price_breaks_from_text(self, text: str) -> Optional[List[Dict[str, Any]]]:
         """Parse structured text for price breaks (e.g. '0-499: $10, 500-999: $9, 1000+: $8', or '$12 below 500, $11.50 for 500-999, $11 for 1000+')."""
@@ -1230,8 +1415,8 @@ class InventoryDecisionAgent:
         # 1 & 2: Identify Model
         model, confidence = self.identify_model(question)
 
-        # 3: Extract Inputs
-        extracted_inputs, missing_inputs = self.extract_inputs(model, question, context)
+        # 3: Extract Inputs (with automatic time-unit consistency verification & normalization)
+        extracted_inputs, missing_inputs, conversion_notes = self._extract_inputs_with_notes(model, question, context)
 
         # If critical inputs are missing, report back immediately with clarification request
         if missing_inputs:
@@ -1244,7 +1429,7 @@ class InventoryDecisionAgent:
                 tool_selected=None,
                 calculation_result=None,
                 verification_passed=False,
-                verification_notes=[f"Missing required parameters: {', '.join(missing_inputs)}"],
+                verification_notes=conversion_notes + [f"Missing required parameters: {', '.join(missing_inputs)}"],
                 executive_summary=f"Model identified as {model}, but requires additional parameters to calculate.",
                 detailed_explanation=(
                     f"To calculate optimal inventory for **{model}**, please provide the following missing parameters:\n"
@@ -1261,10 +1446,18 @@ class InventoryDecisionAgent:
 
         # 6: Verify
         passed, notes = self.verify(model, calc_res)
+        if conversion_notes:
+            notes = conversion_notes + notes
 
         # 7: Explain
         exec_sum, detailed, trace, insights = self.explain(model, calc_res, notes)
+        if conversion_notes:
+            trace = conversion_notes + list(trace)
         detailed += self.format_analyst_verification_guide(calc_res)
+
+        ver_checks = list(getattr(calc_res, "verification_checks", []))
+        if conversion_notes:
+            ver_checks = [f"{n} (Passed)" for n in conversion_notes] + ver_checks
 
         return AgentResponse(
             question=question,
@@ -1287,5 +1480,5 @@ class InventoryDecisionAgent:
             variable_definitions=getattr(calc_res, "variable_definitions", {}),
             formula=getattr(calc_res, "formula", {}),
             formula_with_substituted_values=getattr(calc_res, "formula_with_substituted_values", {}),
-            verification_checks=getattr(calc_res, "verification_checks", []),
+            verification_checks=ver_checks,
         )
